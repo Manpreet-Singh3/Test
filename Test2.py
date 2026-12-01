@@ -126,7 +126,10 @@ def batch_update_generation_collection(db):
             col.drop_index(TEMP_GEN_INDEX)
         print(f"Step 3 Complete -> Total Generation Docs Modified: {total_modified}\n")
 
-# --- 5. SIT.py Calculation Logic for VACAR|DUK ---
+
+# ==============================================================================
+# 5. SIT.PY CALCULATION HELPER FOR VACAR|DUK
+# ==============================================================================
 def compute_duk_from_generation(gen_payload, areas):
     """Recalculates VACAR|DUK metrics from updated generation measurements & badatalinkstatus."""
     measurements = gen_payload.get("measurements", [])
@@ -149,9 +152,11 @@ def compute_duk_from_generation(gen_payload, areas):
         mvabase_gen = areas[gen_id]["MVABase"]
         mvabase = mvabase_gen
 
+        # Zero out low generation (< 0.5 MW)
         if mw < 0.5:
             mw, mw1, mvabase = 0, 0, 0
 
+        # Zero out MVA contribution for bad quality flags
         quality = m.get("Q", 0)
         if quality >= QUALITY_LIMIT and quality < 128:
             mw1, mvabase = 0, 0
@@ -195,29 +200,33 @@ def compute_duk_from_generation(gen_payload, areas):
     }
 
 
-# --- 6. Batch Update for SITcalculations Collection ---
+# ==============================================================================
+# 6. STEP 4: BATCH RECALCULATE SITCALCULATIONS COLLECTION
+# ==============================================================================
 def batch_recalculate_sit_collection(db, areas):
-    """Recalculates VACAR|DUK in SITcalculations in batches via linked header.snapshotID."""
-    print(f"--- Step 4: Batch Updating '{SIT_COLLECTION}' ---")
+    """Creates indexes upfront, then recalculates VACAR|DUK in SITcalculations in batches."""
+    print("============================================================")
+    print(f"STEP 4: Batch Updating '{SIT_COLLECTION}' via '{GENERATION_COLLECTION}'")
+    print("============================================================")
     sit_col = db[SIT_COLLECTION]
     gen_col = db[GENERATION_COLLECTION]
 
     sit_query = {"payload.sitCalcs.BA": {"$in": ["CPLE", "CPLW"]}}
-    total_to_process = sit_col.count_documents(sit_query)
-    print(f"Found {total_to_process} matching documents in '{SIT_COLLECTION}'.")
-    if total_to_process == 0:
-        print("Nothing to update in SITcalculations collection.\n")
-        return
-
+    step_start = time.time()
     total_modified = 0
     batch_number = 0
-    last_id = None
-    start_time = time.time()
+    last_id = None  # Bookmark _id so batches move forward without re-scanning
 
     try:
+        # 1. Create temporary indexes FIRST before querying either collection
+        print(f"-> Creating temporary index '{TEMP_SIT_INDEX}' on {SIT_COLLECTION} (payload.sitCalcs.BA)...")
         sit_col.create_index([("payload.sitCalcs.BA", ASCENDING)], name=TEMP_SIT_INDEX)
-        gen_col.create_index([("header.snapshotID", ASCENDING)], background=True)
 
+        print(f"-> Creating temporary index '{TEMP_SNAP_INDEX}' on {GENERATION_COLLECTION} (header.snapshotID)...")
+        gen_col.create_index([("header.snapshotID", ASCENDING)], name=TEMP_SNAP_INDEX)
+        print("   Indexes ready. Starting batch recalculation...")
+
+        # 2. Stream and update in batches of BATCH_SIZE
         while True:
             batch_query = dict(sit_query)
             if last_id is not None:
@@ -230,6 +239,7 @@ def batch_recalculate_sit_collection(db, areas):
             batch_number += 1
             last_id = sit_docs[-1]["_id"]
 
+            # Fetch all linked generation documents for this batch in a single bulk query
             snapshot_ids = [d.get("header", {}).get("snapshotID") for d in sit_docs if d.get("header", {}).get("snapshotID")]
             gen_map = {
                 g["header"]["snapshotID"]: g.get("payload", {})
@@ -248,6 +258,7 @@ def batch_recalculate_sit_collection(db, areas):
 
                 new_duk_calc = compute_duk_from_generation(gen_payload, areas)
 
+                # Remove CPLE, CPLW, and old VACAR|DUK, then append recalculated DUK
                 updated_calcs = [
                     c for c in doc.get("payload", {}).get("sitCalcs", [])
                     if c.get("BA") not in ("CPLE", "CPLW")
@@ -262,29 +273,58 @@ def batch_recalculate_sit_collection(db, areas):
                 batch_modified = res.modified_count
                 total_modified += batch_modified
 
-            print(f"[SITcalcs] Batch {batch_number} | Modified: {batch_modified} | Total: {total_modified}/{total_to_process} | Time: {round(time.time() - start_time, 2)}s")
+            print(
+                f"   [SITcalcs] Batch {batch_number} | Modified: {batch_modified} | "
+                f"Cumulative Modified: {total_modified} | Elapsed: {round(time.time() - step_start, 2)}s"
+            )
+
     finally:
+        # 3. Clean up both temporary indexes
         if TEMP_SIT_INDEX in sit_col.index_information():
             sit_col.drop_index(TEMP_SIT_INDEX)
-        print(f"Step 4 Complete -> Total SIT Docs Modified: {total_modified}\n")
+            print(f"-> Dropped temporary index '{TEMP_SIT_INDEX}'.")
+        if TEMP_SNAP_INDEX in gen_col.index_information():
+            gen_col.drop_index(TEMP_SNAP_INDEX)
+            print(f"-> Dropped temporary index '{TEMP_SNAP_INDEX}'.")
+        print(f"STEP 4 COMPLETE -> Total SIT Docs Modified: {total_modified} in {round(time.time() - step_start, 2)}s\n")
 
 
-# --- 7. Main Entry Point ---
+# ==============================================================================
+# 7. MASTER ENTRY POINT
+# ==============================================================================
 def main():
+    master_start = time.time()
+    print("************************************************************")
+    print("STARTING MASTER BA MIGRATION (CPLE / CPLW -> DUK)")
+    print("************************************************************\n")
+
     client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=30000, socketTimeoutMS=None)
     try:
+        # Step 1: PostgreSQL
         update_postgres()
+
+        # Step 2: MongoDB Generators Metadata
         db = client[MONGO_DB_NAME]
         areas = update_and_load_mongo_generators(db)
+
+        # Step 3: MongoDB Generation Measurements
         batch_update_generation_collection(db)
+
+        # Step 4: MongoDB SITcalculations Recalculation
         batch_recalculate_sit_collection(db, areas)
-        print("All PostgreSQL and MongoDB batch migration steps completed successfully.")
+
+        print("************************************************************")
+        print(f"MASTER MIGRATION COMPLETED SUCCESSFULLY in {round(time.time() - master_start, 2)}s")
+        print("************************************************************")
+
     except (PyMongoError, psycopg2.Error) as err:
-        print(f"Database error: {err}")
+        print(f"\n[CRITICAL DATABASE ERROR]: {err}")
+    except Exception as ex:
+        print(f"\n[UNEXPECTED ERROR]: {ex}")
     finally:
         client.close()
+        print("MongoDB connection closed.")
 
 
 if __name__ == "__main__":
     main()
-    
