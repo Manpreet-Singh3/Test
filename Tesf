@@ -1,4 +1,4 @@
-CREATE PROCEDURE [dbo].[GetTopCertsPerCAIssuedToday]
+iCREATE PROCEDURE [dbo].[GetTopCertsPerCAIssuedToday]
     @TopCount INT = 2
 AS
 BEGIN
@@ -31,3 +31,223 @@ BEGIN
     WHERE RowNum <= @TopCount;
 END
 GO
+
+
+
+using System;
+using System.Collections.Generic;
+using System.Configuration;
+using System.Data;
+using System.Data.SqlClient;
+using System.IO;
+using System.Net;
+using Org.BouncyCastle.Asn1;
+using Org.BouncyCastle.Asn1.X509;
+using Org.BouncyCastle.Ocsp;
+using Org.BouncyCastle.X509;
+
+// ============================================================================
+// 1. DTO MODEL: CertIssuerPair.cs
+// ============================================================================
+namespace wv_webCARES.Utility.InternalComplianceMonitor.Models
+{
+    public class CertIssuerPair
+    {
+        public int CAId { get; set; }
+        public string LeafCertBase64 { get; set; }
+        public string IssuerCertBase64 { get; set; }
+    }
+}
+
+// ============================================================================
+// 2. OCSP UTILITY: OcspUtility.cs
+// ============================================================================
+namespace wv_webCARES.Utility.InternalComplianceMonitor
+{
+    using wv_webCARES.Utility.InternalComplianceMonitor.Models;
+
+    public static class OcspUtility
+    {
+        /// <summary>
+        /// Extracts the OCSP responder URL internally from each leaf certificate,
+        /// queries the OCSP responder, and returns all OCSP responses as DER byte arrays.
+        /// </summary>
+        public static List<byte[]> GetOcspDerResponses(IEnumerable<CertIssuerPair> certPairs)
+        {
+            var derResponses = new List<byte[]>();
+            var parser = new X509CertificateParser();
+
+            foreach (var pair in certPairs)
+            {
+                if (string.IsNullOrWhiteSpace(pair.LeafCertBase64) ||
+                    string.IsNullOrWhiteSpace(pair.IssuerCertBase64))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    // Parse leaf & issuer certificates
+                    X509Certificate leafCert = parser.ReadCertificate(Convert.FromBase64String(pair.LeafCertBase64));
+                    X509Certificate issuerCert = parser.ReadCertificate(Convert.FromBase64String(pair.IssuerCertBase64));
+
+                    // Extract OCSP URL directly from leaf certificate's AIA extension
+                    string ocspUrl = ExtractOcspUrl(leafCert);
+                    if (string.IsNullOrWhiteSpace(ocspUrl))
+                    {
+                        continue;
+                    }
+
+                    // Build OCSP request
+                    CertificateID certId = new CertificateID(CertificateID.HashSha1, issuerCert, leafCert.SerialNumber);
+                    OcspReqGenerator reqGen = new OcspReqGenerator();
+                    reqGen.AddRequest(certId);
+                    OcspReq ocspReq = reqGen.Generate();
+                    byte[] reqDerBytes = ocspReq.GetEncoded();
+
+                    // Send HTTP POST and collect raw DER response
+                    byte[] respDerBytes = PostOcspRequest(ocspUrl, reqDerBytes);
+                    if (respDerBytes != null && respDerBytes.Length > 0)
+                    {
+                        derResponses.Add(respDerBytes);
+                    }
+                }
+                catch (Exception)
+                {
+                    // Log per-certificate OCSP fetch error here if needed without halting batch
+                }
+            }
+
+            return derResponses;
+        }
+
+        private static string ExtractOcspUrl(X509Certificate leafCert)
+        {
+            Asn1OctetString aiaExt = leafCert.GetExtensionValue(X509Extensions.AuthorityInfoAccess);
+            if (aiaExt == null) return null;
+
+            AuthorityInformationAccess aia = AuthorityInformationAccess.GetInstance(
+                Asn1Object.FromByteArray(aiaExt.GetOctets())
+            );
+
+            foreach (AccessDescription desc in aia.GetAccessDescriptions())
+            {
+                if (desc.AccessMethod.Equals(AccessDescription.IdADOcsp) &&
+                    desc.AccessLocation.TagNo == GeneralName.UniformResourceIdentifier)
+                {
+                    return DerIA5String.GetInstance(desc.AccessLocation.Name).GetString();
+                }
+            }
+
+            return null;
+        }
+
+        private static byte[] PostOcspRequest(string ocspUrl, byte[] reqDerBytes)
+        {
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(ocspUrl);
+            request.Method = "POST";
+            request.ContentType = "application/ocsp-request";
+            request.Accept = "application/ocsp-response";
+            request.ContentLength = reqDerBytes.Length;
+
+            using (Stream reqStream = request.GetRequestStream())
+            {
+                reqStream.Write(reqDerBytes, 0, reqDerBytes.Length);
+            }
+
+            using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
+            using (Stream respStream = response.GetResponseStream())
+            using (MemoryStream ms = new MemoryStream())
+            {
+                respStream.CopyTo(ms);
+                return ms.ToArray();
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. MONITOR INTERFACE & CLASS: OcspComplianceMonitor.cs
+// ============================================================================
+namespace wv_webCARES.Utility.InternalComplianceMonitor.Monitors
+{
+    using wv_webCARES.Utility.InternalComplianceMonitor.Models;
+
+    public interface IComplianceMonitor
+    {
+        void Execute();
+    }
+
+    public class OcspComplianceMonitor : IComplianceMonitor
+    {
+        public void Execute()
+        {
+            // 1. Read configurable cert count per CA (defaults to 2)
+            int topCount = GetConfiguredCertCount();
+
+            // 2. Fetch top N certs per CAId issued today + CA.CertAsBase64 via Stored Procedure
+            List<CertIssuerPair> certPairs = GetCertPairsFromProcedure(topCount);
+
+            // 3. Extract OCSP URLs internally and retrieve DER-encoded OCSP responses
+            List<byte[]> ocspDerResponses = OcspUtility.GetOcspDerResponses(certPairs);
+
+            // 4. Pass each DER response into your linting/logging pipeline
+            foreach (byte[] derResponse in ocspDerResponses)
+            {
+                // TODO: Send derResponse to OcspLintingRequest / CertificateValidation and log to OcspLinterLogs
+            }
+        }
+
+        private int GetConfiguredCertCount()
+        {
+            string rawValue = ConfigurationManager.AppSettings["OcspMonitorCertCountPerCA"];
+            return int.TryParse(rawValue, out int count) && count > 0 ? count : 2;
+        }
+
+        private List<CertIssuerPair> GetCertPairsFromProcedure(int topCount)
+        {
+            var list = new List<CertIssuerPair>();
+            string connStr = ConfigurationManager.ConnectionStrings["webCARES"].ConnectionString;
+
+            using (var conn = new SqlConnection(connStr))
+            using (var cmd = new SqlCommand("GetTopCertsPerCAIssuedToday", conn))
+            {
+                cmd.CommandType = CommandType.StoredProcedure;
+                cmd.Parameters.Add("@TopCount", SqlDbType.Int).Value = topCount;
+                conn.Open();
+
+                using (var reader = cmd.ExecuteReader())
+                {
+                    while (reader.Read())
+                    {
+                        list.Add(new CertIssuerPair
+                        {
+                            CAId = reader.GetInt32(reader.GetOrdinal("CAId")),
+                            LeafCertBase64 = reader["LeafCertBase64"].ToString(),
+                            IssuerCertBase64 = reader["IssuerCertBase64"].ToString()
+                        });
+                    }
+                }
+            }
+
+            return list;
+        }
+    }
+}
+
+// ============================================================================
+// 4. BACKGROUND JOB ENTRY POINT: ComplianceJobs.cs
+// ============================================================================
+namespace wv_webCARES.Jobs
+{
+    using wv_webCARES.Utility.InternalComplianceMonitor.Monitors;
+
+    public static class ComplianceJobs
+    {
+        public static void RunOCSPComplianceMonitorJob()
+        {
+            IComplianceMonitor monitor = new OcspComplianceMonitor();
+            monitor.Execute();
+        }
+    }
+}
