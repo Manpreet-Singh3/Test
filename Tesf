@@ -1,271 +1,33 @@
-public class OcspUtilityResult
-{
-    public bool Success { get; set; }
-
-    public string ErrorMessage { get; set; }
-
-    public string OcspUrl { get; set; }
-
-    public string SerialNumber { get; set; }
-
-    public string CertificateStatus { get; set; }
-
-    // Original OCSP response
-    public byte[] OcspResponseDer { get; set; }
-
-    // Responder signing certificate
-    public byte[] ResponderCertificateDer { get; set; }
-
-    public bool ResponderCertificateEmbedded { get; set; }
-
-    public bool SignatureValid { get; set; }
-
-    public DateTime? ThisUpdate { get; set; }
-
-    public DateTime? NextUpdate { get; set; }
-}
-using Org.BouncyCastle.Asn1;
-using Org.BouncyCastle.Asn1.X509;
-using Org.BouncyCastle.Ocsp;
-using Org.BouncyCastle.OpenSsl;
-using Org.BouncyCastle.X509;
-using System.Net.Http.Headers;
-
-public static class OcspUtility
-{
-    private const string AiaOid = "1.3.6.1.5.5.7.1.1";
-
-    private const string OcspOid = "1.3.6.1.5.5.7.48.1";
-
-    // Main method
-    public static async Task<OcspUtilityResult> GetOcspResponseAsync(
-        string certificatePem,
-        string issuerCertificatePem,
-        HttpClient httpClient,
-        CancellationToken cancellationToken = default)
-    {
-        var result = new OcspUtilityResult();
-
-        try
-        {
-            // 1. Parse certificates
-            var certificate = ReadCertificate(certificatePem);
-
-            var issuerCertificate =
-                ReadCertificate(issuerCertificatePem);
-
-            result.SerialNumber =
-                certificate.SerialNumber.ToString(16);
-
-            // 2. Extract OCSP URL
-            string ocspUrl = GetOcspUrl(certificate);
-
-            if (string.IsNullOrWhiteSpace(ocspUrl))
-            {
-                result.ErrorMessage =
-                    "OCSP responder URL not found in AIA extension.";
-
-                return result;
-            }
-
-            result.OcspUrl = ocspUrl;
-
-            // 3. Generate CertID
-            var certId = new CertificateID(
-                CertificateID.HashSha1,
-                issuerCertificate,
-                certificate.SerialNumber);
-
-            // 4. Generate OCSP request
-            var generator = new OCSPReqGenerator();
-
-            generator.AddRequest(certId);
-
-            byte[] requestBytes =
-                generator.Generate().GetEncoded();
-
-            // 5. Send OCSP request
-            using var request =
-                new HttpRequestMessage(HttpMethod.Post, ocspUrl);
-
-            request.Content =
-                new ByteArrayContent(requestBytes);
-
-            request.Content.Headers.ContentType =
-                new MediaTypeHeaderValue("application/ocsp-request");
-
-            request.Headers.Accept.Add(
-                new MediaTypeWithQualityHeaderValue(
-                    "application/ocsp-response"));
-
-            using var response = await httpClient.SendAsync(
-                request,
-                HttpCompletionOption.ResponseContentRead,
-                cancellationToken);
-
-            response.EnsureSuccessStatusCode();
-
-            // 6. Read response DER
-            byte[] responseBytes =
-                await response.Content.ReadAsByteArrayAsync(
-                    cancellationToken);
-
-            result.OcspResponseDer = responseBytes;
-
-            // 7. Parse response
-            var ocspResponse = new OcspResp(responseBytes);
-
-            if (ocspResponse.Status != OcspRespStatus.Successful)
-            {
-                result.ErrorMessage =
-                    $"OCSP request failed: {ocspResponse.Status}";
-
-                return result;
-            }
-
-            var basicResponse =
-                ocspResponse.GetResponseObject() as BasicOcspResp;
-
-            if (basicResponse == null)
-            {
-                result.ErrorMessage =
-                    "Invalid Basic OCSP response.";
-
-                return result;
-            }
-
-            // 8. Find requested certificate
-            var singleResponse = basicResponse.Responses
-                .FirstOrDefault(x =>
-                    x.GetCertID().Equals(certId));
-
-            if (singleResponse == null)
-            {
-                result.ErrorMessage =
-                    "Certificate not found in OCSP response.";
-
-                return result;
-            }
-
-            // 9. Certificate status
-            var certStatus = singleResponse.GetCertStatus();
-
-            if (certStatus == null)
-                result.CertificateStatus = "GOOD";
-
-            else if (certStatus is RevokedStatus)
-                result.CertificateStatus = "REVOKED";
-
-            else if (certStatus is UnknownStatus)
-                result.CertificateStatus = "UNKNOWN";
-
-            result.ThisUpdate = singleResponse.ThisUpdate;
-            result.NextUpdate = singleResponse.NextUpdate;
-
-            // 10. Extract responder certificate
-            var responderCertificates = basicResponse.GetCerts();
-
-            result.ResponderCertificateEmbedded =
-                responderCertificates.Length > 0;
-
-            foreach (var responderCert in responderCertificates)
-            {
-                if (basicResponse.IsSignatureValid(
-                    responderCert.GetPublicKey()))
-                {
-                    result.ResponderCertificateDer =
-                        responderCert.GetEncoded();
-
-                    result.SignatureValid = true;
-
-                    break;
-                }
-            }
-
-            if (!result.SignatureValid)
-            {
-                result.ErrorMessage =
-                    "Responder signing certificate not found or signature verification failed.";
-
-                return result;
-            }
-
-            result.Success = true;
-
-            return result;
-        }
-        catch (Exception ex)
-        {
-            result.ErrorMessage = ex.Message;
-            return result;
-        }
-    }
-
-    // Parse PEM certificate
-    private static X509Certificate ReadCertificate(string pem)
-    {
-        using var reader = new StringReader(pem);
-
-        var pemReader = new PemReader(reader);
-
-        return pemReader.ReadObject() as X509Certificate
-            ?? throw new Exception("Invalid PEM certificate.");
-    }
-
-    // Extract OCSP URL from AIA extension
-    private static string GetOcspUrl(X509Certificate certificate)
-    {
-        var extension = certificate.GetExtensionValue(AiaOid);
-
-        if (extension == null)
-            return null;
-
-        var aia = AuthorityInformationAccess.GetInstance(
-            Asn1Object.FromByteArray(extension.GetOctets()));
-
-        foreach (var accessDescription in aia.GetAccessDescriptions())
-        {
-            if (accessDescription.AccessMethod.Id != OcspOid)
-                continue;
-
-            var location = accessDescription.AccessLocation;
-
-            if (location.TagNo != GeneralName.UniformResourceIdentifier)
-                continue;
-
-            string url = DerIA5String.GetInstance(
-                location.Name).GetString();
-
-            if (Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
-                (uri.Scheme == Uri.UriSchemeHttp ||
-                 uri.Scheme == Uri.UriSchemeHttps))
-            {
-                return url;
-            }
-        }
-
-        return null;
-    }
-}
-
-var result = await OcspUtility.GetOcspResponseAsync(
-    certificatePem,
-    issuerCertificatePem,
-    httpClient);
-
-if (result.Success)
-{
-    // Save OCSP response DER
-    File.WriteAllBytes(
-        "ocsp-response.der",
-        result.OcspResponseDer);
-
-    // Save responder certificate DER
-    File.WriteAllBytes(
-        "responder-certificate.der",
-        result.ResponderCertificateDer);
-}
-else
-{
-    Console.WriteLine(result.ErrorMessage);
-}
+CREATE PROCEDURE [dbo].[GetTopCertsPerCAIssuedToday]
+    @TopCount INT = 2
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE @TodayStart DATETIME = CAST(GETDATE() AS DATE); -- Switch to GETUTCDATE() if DB stores UTC
+    DECLARE @TomorrowStart DATETIME = DATEADD(DAY, 1, @TodayStart);
+
+    WITH RankedCerts AS (
+        SELECT 
+            c.CAId,
+            c.CertAsBase64 AS LeafCertBase64,
+            ca.CertAsBase64 AS IssuerCertBase64,
+            ROW_NUMBER() OVER (
+                PARTITION BY c.CAId 
+                ORDER BY c.IssuedDateTime DESC
+            ) AS RowNum
+        FROM [dbo].[Certificates] c -- Replace with your leaf certificate table name
+        INNER JOIN [dbo].[CA] ca ON c.CAId = ca.CAId
+        WHERE c.IssuedDateTime >= @TodayStart 
+          AND c.IssuedDateTime < @TomorrowStart
+          AND c.CertAsBase64 IS NOT NULL
+          AND ca.CertAsBase64 IS NOT NULL
+    )
+    SELECT 
+        CAId,
+        LeafCertBase64,
+        IssuerCertBase64
+    FROM RankedCerts
+    WHERE RowNum <= @TopCount;
+END
+GO
