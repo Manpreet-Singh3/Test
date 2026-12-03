@@ -1,74 +1,22 @@
-CREATE PROCEDURE [dbo].[usp_GetTopCertsPerCALast24Hours]
-    @TopCount INT = 2
-AS
-BEGIN
-    SET NOCOUNT ON;
-
-    -- Rolling 24-hour window (use GETUTCDATE() if DB stores UTC timestamps)
-    DECLARE @WindowStart DATETIME = DATEADD(HOUR, -24, GETDATE());
-
-    WITH RankedCerts AS (
-        SELECT 
-            c.CAId,
-            c.CertAsBase64 AS LeafCertBase64,
-            ca.CertAsBase64 AS IssuerCertBase64,
-            ROW_NUMBER() OVER (
-                PARTITION BY c.CAId 
-                ORDER BY c.IssuedDateTime DESC
-            ) AS RowNum
-        FROM [dbo].[Certificates] c -- Replace with your leaf certificate table name
-        INNER JOIN [dbo].[CA] ca ON c.CAId = ca.CAId
-        WHERE c.IssuedDateTime >= @WindowStart
-          AND c.CertAsBase64 IS NOT NULL
-          AND ca.CertAsBase64 IS NOT NULL
-          AND ca.Enabled = 1
-          AND ca.ExpirationDateTime > GETDATE() -- Use GETUTCDATE() if DB stores UTC
-    )
-    SELECT 
-        CAId,
-        LeafCertBase64,
-        IssuerCertBase64
-    FROM RankedCerts
-    WHERE RowNum <= @TopCount;
-END
-GO
-
-
 using System;
-using System.Collections.Generic;
-using System.Configuration;
-using System.Data;
-using System.Data.Common;
-using System.Data.SqlClient;
-using System.IO;
-using System.Linq;
-using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
 using Org.BouncyCastle.Asn1;
+using Org.BouncyCastle.Asn1.Oiw;
 using Org.BouncyCastle.Asn1.X509;
+using Org.BouncyCastle.Crypto.Operators;
 using Org.BouncyCastle.Ocsp;
 using Org.BouncyCastle.X509;
-// Ensure your project's DatabaseManager & GetColumnValue extension namespace is imported here
 
-// ============================================================================
-// 1. DTO MODEL: CertIssuerPair.cs
-// ============================================================================
-namespace wv_webCARES.Utility.InternalComplianceMonitor.Models
-{
-    public class CertIssuerPair
-    {
-        public int CAId { get; set; }
-        public string LeafCertBase64 { get; set; }
-        public string IssuerCertBase64 { get; set; }
-    }
-}
-
-// ============================================================================
-// 2. OCSP UTILITY (SINGLE PAIR -> DER BYTE[]): OcspUtility.cs
-// ============================================================================
-namespace wv_webCARES.Utility.InternalComplianceMonitor
+namespace wv_webCARES.Utility.PKITools
 {
     public static class OcspUtility
     {
+        private static readonly HttpClient _httpClient = new HttpClient
+        {
+            Timeout = TimeSpan.FromSeconds(15)
+        };
+
         /// <summary>
         /// Takes a single leaf & issuer certificate Base64 pair, extracts the OCSP URL
         /// internally from the leaf certificate, queries the responder, and returns the raw DER byte[].
@@ -92,7 +40,9 @@ namespace wv_webCARES.Utility.InternalComplianceMonitor
             }
 
             // 2. Build OCSP Request
-            CertificateID certId = new CertificateID(CertificateID.HashSha1, issuerCert, leafCert.SerialNumber);
+            var digestCalculator = Asn1DigestFactory.Get(OiwObjectIdentifiers.IdSha1);
+            CertificateID certId = new CertificateID(digestCalculator, issuerCert, leafCert.SerialNumber);
+
             OcspReqGenerator reqGen = new OcspReqGenerator();
             reqGen.AddRequest(certId);
             OcspReq ocspReq = reqGen.Generate();
@@ -125,135 +75,15 @@ namespace wv_webCARES.Utility.InternalComplianceMonitor
 
         private static byte[] PostOcspRequest(string ocspUrl, byte[] reqDerBytes)
         {
-            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(ocspUrl);
-            request.Method = "POST";
-            request.ContentType = "application/ocsp-request";
-            request.Accept = "application/ocsp-response";
-            request.ContentLength = reqDerBytes.Length;
+            using var request = new HttpRequestMessage(HttpMethod.Post, ocspUrl);
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/ocsp-response"));
+            request.Content = new ByteArrayContent(reqDerBytes);
+            request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/ocsp-request");
 
-            using (Stream reqStream = request.GetRequestStream())
-            {
-                reqStream.Write(reqDerBytes, 0, reqDerBytes.Length);
-            }
+            using HttpResponseMessage response = _httpClient.Send(request);
+            response.EnsureSuccessStatusCode();
 
-            using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
-            using (Stream respStream = response.GetResponseStream())
-            using (MemoryStream ms = new MemoryStream())
-            {
-                respStream.CopyTo(ms);
-                return ms.ToArray();
-            }
-        }
-    }
-}
-
-// ============================================================================
-// 3. REPOSITORY METHOD & PARSER (Matches your CertificateRepository pattern)
-// ============================================================================
-namespace wv_webCARES.Utility.InternalComplianceMonitor.Repository
-{
-    using wv_webCARES.Utility.InternalComplianceMonitor.Models;
-
-    public class ComplianceMonitorRepository
-    {
-        /// <summary>
-        /// Gets top N certificates issued today per active CA along with Issuer CertAsBase64.
-        /// </summary>
-        public List<CertIssuerPair> GetTopCertsPerCAIssuedToday(int topCount)
-        {
-            string procedureName = "usp_GetTopCertsPerCAIssuedToday";
-            DbParameter[] parameters = new DbParameter[]
-            {
-                new SqlParameter("@TopCount", topCount)
-            };
-
-            List<CertIssuerPair> certPairs = DatabaseManager
-                .GetListFromProcedure(procedureName, ParseCertIssuerPair, parameters)
-                .ToList();
-
-            return certPairs;
-        }
-
-        /// <summary>
-        /// Parse the CertIssuerPair model from DataRow.
-        /// </summary>
-        private CertIssuerPair ParseCertIssuerPair(DataRow record)
-        {
-            CertIssuerPair model = new CertIssuerPair
-            {
-                CAId = record.GetColumnValue<int>("CAId", 0),
-                LeafCertBase64 = record.GetColumnValue<string>("LeafCertBase64", string.Empty),
-                IssuerCertBase64 = record.GetColumnValue<string>("IssuerCertBase64", string.Empty)
-            };
-
-            return model;
-        }
-    }
-}
-
-// ============================================================================
-// 4. MONITOR INTERFACE & EXECUTION: OcspComplianceMonitor.cs
-// ============================================================================
-namespace wv_webCARES.Utility.InternalComplianceMonitor.Monitors
-{
-    using wv_webCARES.Utility.InternalComplianceMonitor.Models;
-    using wv_webCARES.Utility.InternalComplianceMonitor.Repository;
-
-    public interface IComplianceMonitor
-    {
-        void Execute();
-    }
-
-    public class OcspComplianceMonitor : IComplianceMonitor
-    {
-        private readonly ComplianceMonitorRepository _repository = new ComplianceMonitorRepository();
-
-        public void Execute()
-        {
-            int topCount = GetConfiguredCertCount();
-            List<CertIssuerPair> certPairs = _repository.GetTopCertsPerCAIssuedToday(topCount);
-            List<byte[]> ocspDerResponses = new List<byte[]>();
-
-            foreach (var pair in certPairs)
-            {
-                try
-                {
-                    byte[] derResponse = OcspUtility.GetOcspDerResponse(pair.LeafCertBase64, pair.IssuerCertBase64);
-                    if (derResponse != null && derResponse.Length > 0)
-                    {
-                        ocspDerResponses.Add(derResponse);
-                    }
-                }
-                catch (Exception)
-                {
-                    // Log failure for pair.CAId without stopping remaining CAs
-                }
-            }
-
-            // TODO: Pass ocspDerResponses (or process inside the loop above) to your linter / OcspLinterLogs
-        }
-
-        private int GetConfiguredCertCount()
-        {
-            string rawValue = ConfigurationManager.AppSettings["OcspMonitorCertCountPerCA"];
-            return int.TryParse(rawValue, out int count) && count > 0 ? count : 2;
-        }
-    }
-}
-
-// ============================================================================
-// 5. BACKGROUND JOB ENTRY POINT: ComplianceJobs.cs
-// ============================================================================
-namespace wv_webCARES.Jobs
-{
-    using wv_webCARES.Utility.InternalComplianceMonitor.Monitors;
-
-    public static class ComplianceJobs
-    {
-        public static void RunOCSPComplianceMonitorJob()
-        {
-            IComplianceMonitor monitor = new OcspComplianceMonitor();
-            monitor.Execute();
+            return response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
         }
     }
 }
