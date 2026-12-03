@@ -1,0 +1,81 @@
+CREATE PROCEDURE [dbo].[usp_GetActiveIssuerCertificates]
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    SELECT 
+        CAId,
+        CertAsBase64 AS IssuerCertBase64
+    FROM [dbo].[CA]
+    WHERE CertAsBase64 IS NOT NULL
+      AND Enabled = 1
+      AND ExpirationDateTime > GETDATE(); -- Switch to GETUTCDATE() if DB stores UTC
+END
+GO
+
+namespace wv_webCARES.Utility.InternalComplianceMonitor.Models
+{
+    public class IssuerCertItem
+    {
+        public int CAId { get; set; }
+        public string IssuerCertBase64 { get; set; }
+    }
+}
+
+public List<IssuerCertItem> GetActiveIssuerCertificates()
+{
+    string procedureName = "usp_GetActiveIssuerCertificates";
+    DbParameter[] parameters = Array.Empty<DbParameter>();
+
+    List<IssuerCertItem> issuers = DatabaseManager
+        .GetListFromProcedure(procedureName, ParseIssuerCertItem, parameters)
+        .ToList();
+
+    return issuers;
+}
+
+private IssuerCertItem ParseIssuerCertItem(DataRow record)
+{
+    return new IssuerCertItem
+    {
+        CAId = record.GetColumnValue<int>("CAId", 0),
+        IssuerCertBase64 = record.GetColumnValue<string>("IssuerCertBase64", string.Empty)
+    };
+}
+
+using System;
+using System.Collections.Generic;
+using wv_webCARES.Utility.InternalComplianceMonitor.Models;
+using wv_webCARES.Utility.InternalComplianceMonitor.Repository;
+
+namespace wv_webCARES.Utility.InternalComplianceMonitor.Monitors
+{
+    public class IssuerCertificateComplianceMonitor : IComplianceMonitor
+    {
+        private readonly ComplianceMonitorRepository _repository = new ComplianceMonitorRepository();
+
+        public void Execute()
+        {
+            List<IssuerCertItem> activeIssuers = _repository.GetActiveIssuerCertificates();
+
+            foreach (var issuer in activeIssuers)
+            {
+                if (string.IsNullOrWhiteSpace(issuer.IssuerCertBase64))
+                    continue;
+
+                try
+                {
+                    // Convert Base64 to DER byte[] if your linter expects raw DER bytes
+                    byte[] issuerCertDer = Convert.FromBase64String(issuer.IssuerCertBase64);
+
+                    // TODO: Call your Issuer CA Certificate Linter / Validation service
+                    // and save the result to your Linter Logs table for issuer.CAId
+                }
+                catch (Exception)
+                {
+                    // Log error for issuer.CAId without stopping remaining CAs
+                }
+            }
+        }
+    }
+}
