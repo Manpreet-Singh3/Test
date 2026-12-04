@@ -1,514 +1,111 @@
-iusing System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Net;
-using System.Text;
-
-namespace wv_webCARES.Utility.InternalComplianceMonitor
+public static void SendFailureEmail(
+    string subject,
+    string introText,
+    string artifactColumnHeader,
+    List<LintingFailureItem> failedItems,
+    List<string> recipients)
 {
-    public class LintingFailureItem
+    if (failedItems == null || !failedItems.Any())
+        return;
+
+    var notification = new Notification
     {
-        public string ArtifactPem { get; set; }
-        public string ErrorMessage { get; set; }
-        public List<Linter> Linters { get; set; }
-    }
+        RecipientList = recipients ?? new List<string>(),
+        Subject = subject
+    };
 
-    public static class LintingAlertHelper
+    StringBuilder sb = new StringBuilder();
+    sb.Append(@"
+        <html>
+        <body style='font-family: Segoe UI, Arial, sans-serif; font-size: 12px;'>
+            <p>Hi Team,</p>
+            <p>" + WebUtility.HtmlEncode(introText) + @"</p>
+            <p><b>Execution Time:</b> " + DateTime.Now.ToString("MM/dd/yyyy HH:mm:ss") + @"</p>
+            <table border='1' cellpadding='6' cellspacing='0' style='border-collapse: collapse; width: 100%; table-layout: fixed;'>
+                <thead>
+                    <tr style='background-color: #f2f2f2; text-align: left;'>
+                        <th style='width: 35%;'>" + WebUtility.HtmlEncode(artifactColumnHeader) + @"</th>
+                        <th style='width: 20%;'>Error</th>
+                        <th style='width: 15%;'>Linter Name</th>
+                        <th style='width: 18%;'>Code</th>
+                        <th style='width: 12%;'>Severity</th>
+                    </tr>
+                </thead>
+                <tbody>");
+
+    foreach (var item in failedItems)
     {
-        public static string ConvertRawBase64ToPem(string label, string rawBase64)
-        {
-            byte[] rawBytes = Convert.FromBase64String(rawBase64.Trim());
-            string formattedBase64 = Convert.ToBase64String(rawBytes, Base64FormattingOptions.InsertLineBreaks);
-            return $"-----BEGIN {label}-----\n{formattedBase64}\n-----END {label}-----";
-        }
-
-        public static string ConvertDerToPem(string label, byte[] derBytes)
-        {
-            string formattedBase64 = Convert.ToBase64String(derBytes, Base64FormattingOptions.InsertLineBreaks);
-            return $"-----BEGIN {label}-----\n{formattedBase64}\n-----END {label}-----";
-        }
-
-        public static void SendFailureEmail(
-            string subject,
-            string introText,
-            string artifactColumnHeader,
-            List<LintingFailureItem> failedItems,
-            List<string> recipients)
-        {
-            if (failedItems == null || !failedItems.Any())
-                return;
-
-            var notification = new Notification
+        var applicableLinters = (item.Linters ?? new List<wv_webCARES.Models.Linter>())
+            .Where(l => !l.Result)
+            .Select(l => new
             {
-                RecipientList = recipients ?? new List<string>(),
-                Subject = subject
-            };
+                l.LinterName,
+                Results = (l.LinterResults ?? new List<LinterResult>())
+                    .Where(r => string.Equals(r.Severity, "Error", StringComparison.OrdinalIgnoreCase))
+                    .ToList()
+            })
+            .Where(l => l.Results.Any())
+            .ToList();
 
-            StringBuilder sb = new StringBuilder();
-            sb.Append(@"
-                <html>
-                <body style='font-family: Segoe UI, Arial, sans-serif; font-size: 12px;'>
-                    <p>Hi Team,</p>
-                    <p>" + WebUtility.HtmlEncode(introText) + @"</p>
-                    <p><b>Execution Time:</b> " + DateTime.Now.ToString("MM/dd/yyyy HH:mm:ss") + @"</p>
-                    <table border='1' cellpadding='6' cellspacing='0' style='border-collapse: collapse; width: 100%; table-layout: fixed;'>
-                        <thead>
-                            <tr style='background-color: #f2f2f2; text-align: left;'>
-                                <th style='width: 35%;'>" + WebUtility.HtmlEncode(artifactColumnHeader) + @"</th>
-                                <th style='width: 20%;'>Error</th>
-                                <th style='width: 15%;'>Linter Name</th>
-                                <th style='width: 18%;'>Code</th>
-                                <th style='width: 12%;'>Severity</th>
-                            </tr>
-                        </thead>
-                        <tbody>");
+        int itemRowSpan = applicableLinters.Sum(l => l.Results.Count);
+        if (itemRowSpan == 0) itemRowSpan = 1;
 
-            foreach (var item in failedItems)
+        string formattedPem = $"<pre style='font-family: Consolas, monospace; font-size: 10px; white-space: pre-wrap; word-break: break-all; margin: 0;'>{WebUtility.HtmlEncode(item.ArtifactPem)}</pre>";
+        string formattedError = WebUtility.HtmlEncode(item.ErrorMessage);
+
+        bool isFirstRowOfItem = true;
+
+        if (!applicableLinters.Any())
+        {
+            sb.Append($@"
+                <tr>
+                    <td style='vertical-align: top;'>{formattedPem}</td>
+                    <td style='vertical-align: top;'>{formattedError}</td>
+                    <td colspan='3'>N/A</td>
+                </tr>");
+        }
+        else
+        {
+            foreach (var linter in applicableLinters)
             {
-                var applicableLinters = new List<Linter>();
-                if (item.Linters != null)
+                int linterRowSpan = linter.Results.Count;
+                bool isFirstRowOfLinter = true;
+
+                foreach (var err in linter.Results)
                 {
-                    applicableLinters = item.Linters
-                        .Where(l => !l.Result || (l.LinterResults != null && l.LinterResults.Any()))
-                        .ToList();
-                }
+                    sb.Append("<tr>");
 
-                int itemRowSpan = applicableLinters.Sum(l =>
-                    (l.LinterResults != null && l.LinterResults.Any()) ? l.LinterResults.Count : 1);
-
-                if (itemRowSpan == 0) itemRowSpan = 1;
-
-                string formattedPem = $"<pre style='font-family: Consolas, monospace; font-size: 10px; white-space: pre-wrap; word-break: break-all; margin: 0;'>{WebUtility.HtmlEncode(item.ArtifactPem)}</pre>";
-                string formattedError = WebUtility.HtmlEncode(item.ErrorMessage);
-
-                bool isFirstRowOfItem = true;
-
-                if (!applicableLinters.Any())
-                {
-                    sb.Append($@"
-                        <tr>
-                            <td style='vertical-align: top;'>{formattedPem}</td>
-                            <td style='vertical-align: top;'>{formattedError}</td>
-                            <td colspan='3'>N/A</td>
-                        </tr>");
-                }
-                else
-                {
-                    foreach (var linter in applicableLinters)
+                    if (isFirstRowOfItem)
                     {
-                        var results = linter.LinterResults ?? new List<LinterResult>();
-                        int linterRowSpan = results.Any() ? results.Count : 1;
-                        bool isFirstRowOfLinter = true;
-
-                        if (!results.Any())
-                        {
-                            sb.Append("<tr>");
-                            if (isFirstRowOfItem)
-                            {
-                                sb.Append($"<td rowspan='{itemRowSpan}' style='vertical-align: top;'>{formattedPem}</td>");
-                                sb.Append($"<td rowspan='{itemRowSpan}' style='vertical-align: top;'>{formattedError}</td>");
-                                isFirstRowOfItem = false;
-                            }
-                            sb.Append($"<td style='vertical-align: top;'>{linter.LinterName}</td>");
-                            sb.Append("<td colspan='2'>Failed (No specific error code)</td>");
-                            sb.Append("</tr>");
-                        }
-                        else
-                        {
-                            foreach (var err in results)
-                            {
-                                sb.Append("<tr>");
-
-                                if (isFirstRowOfItem)
-                                {
-                                    sb.Append($"<td rowspan='{itemRowSpan}' style='vertical-align: top;'>{formattedPem}</td>");
-                                    sb.Append($"<td rowspan='{itemRowSpan}' style='vertical-align: top;'>{formattedError}</td>");
-                                    isFirstRowOfItem = false;
-                                }
-
-                                if (isFirstRowOfLinter)
-                                {
-                                    sb.Append($"<td rowspan='{linterRowSpan}' style='vertical-align: top;'>{linter.LinterName}</td>");
-                                    isFirstRowOfLinter = false;
-                                }
-
-                                sb.Append($"<td style='vertical-align: top;'>{err.Code}</td>");
-                                sb.Append($"<td style='vertical-align: top;'>{err.Severity}</td>");
-                                sb.Append("</tr>");
-                            }
-                        }
+                        sb.Append($"<td rowspan='{itemRowSpan}' style='vertical-align: top;'>{formattedPem}</td>");
+                        sb.Append($"<td rowspan='{itemRowSpan}' style='vertical-align: top;'>{formattedError}</td>");
+                        isFirstRowOfItem = false;
                     }
+
+                    if (isFirstRowOfLinter)
+                    {
+                        sb.Append($"<td rowspan='{linterRowSpan}' style='vertical-align: top;'>{linter.LinterName}</td>");
+                        isFirstRowOfLinter = false;
+                    }
+
+                    sb.Append($"<td style='vertical-align: top;'>{err.Code}</td>");
+                    sb.Append($"<td style='vertical-align: top;'>{err.Severity}</td>");
+                    sb.Append("</tr>");
                 }
             }
-
-            sb.Append(@"
-                        </tbody>
-                    </table>
-                    <br/>
-                    <p>Sincerely,<br/>System Monitor</p>
-                </body>
-                </html>");
-
-            notification.NotificationMessage = sb.ToString();
-
-            var notificationController = new NotificationController();
-            notificationController.SendEmailNotification(notification);
         }
     }
+
+    sb.Append(@"
+                </tbody>
+            </table>
+            <br/>
+            <p>Sincerely,<br/>System Monitor</p>
+        </body>
+        </html>");
+
+    notification.NotificationMessage = sb.ToString();
+
+    var notificationController = new NotificationController();
+    notificationController.SendEmailNotification(notification);
 }
-
-
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading.Tasks;
-using wv_webCARES.Linter.Service;
-
-namespace wv_webCARES.Utility.InternalComplianceMonitor.Monitors
-{
-    public class OcspComplianceMonitor : IOcspComplianceMonitor
-    {
-        private readonly IComplianceRepository _complianceRepo;
-        private readonly ILinterService _linterService;
-
-        public OcspComplianceMonitor(
-            IComplianceRepository complianceRepository,
-            ILinterService linterService)
-        {
-            _complianceRepo = complianceRepository;
-            _linterService = linterService;
-        }
-
-        public async Task ExecuteAsync()
-        {
-            List<CertIssuerPair> certPairs = _complianceRepo.GetTopCertsPerCAIssuedToday(2);
-            var failedItems = new List<LintingFailureItem>();
-
-            foreach (var pair in certPairs)
-            {
-                string ocspPem = string.Empty;
-                try
-                {
-                    byte[] derResponse = OcspUtility.GetOcspDerResponse(pair.LeafCertBase64, pair.IssuerCertBase64);
-
-                    if (derResponse != null && derResponse.Length > 0)
-                    {
-                        ocspPem = LintingAlertHelper.ConvertDerToPem("OCSP RESPONSE", derResponse);
-
-                        var lintResult = await _linterService.LintOcspResponseAsync(derResponse);
-
-                        if (lintResult != null && !lintResult.IsCompliant)
-                        {
-                            failedItems.Add(new LintingFailureItem
-                            {
-                                ArtifactPem = ocspPem,
-                                ErrorMessage = "OCSP Response failed compliance linting checks.",
-                                Linters = lintResult.Linters
-                            });
-                        }
-                    }
-                    else
-                    {
-                        failedItems.Add(new LintingFailureItem
-                        {
-                            ArtifactPem = "N/A (Empty DER Response)",
-                            ErrorMessage = "OCSP responder returned an empty or null response."
-                        });
-                    }
-                }
-                catch (Exception ex)
-                {
-                    failedItems.Add(new LintingFailureItem
-                    {
-                        ArtifactPem = string.IsNullOrEmpty(ocspPem) ? "N/A" : ocspPem,
-                        ErrorMessage = $"Exception during OCSP linting: {ex.Message}"
-                    });
-                }
-            }
-
-            if (failedItems.Any())
-            {
-                var recipients = new List<string>
-                {
-                    // TODO: Add recipient emails or load from ApplicationSettings
-                };
-
-                LintingAlertHelper.SendFailureEmail(
-                    subject: "Alert: OCSP Linting Compliance Failure",
-                    introText: "Please be informed that one or more OCSP responses failed compliance linting checks:",
-                    artifactColumnHeader: "OCSP Response (PEM)",
-                    failedItems: failedItems,
-                    recipients: recipients);
-            }
-        }
-    }
-}
-
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading.Tasks;
-using wv_webCARES.Linter.Service;
-
-namespace wv_webCARES.Utility.InternalComplianceMonitor.Monitors
-{
-    public class IssuerCertificateComplianceMonitor : IIssuerCertificateComplianceMonitor
-    {
-        private readonly IComplianceRepository _complianceRepo;
-        private readonly ILinterService _linterService;
-
-        public IssuerCertificateComplianceMonitor(
-            IComplianceRepository complianceRepository,
-            ILinterService linterService)
-        {
-            _complianceRepo = complianceRepository;
-            _linterService = linterService;
-        }
-
-        public async Task ExecuteAsync()
-        {
-            List<IssuerCertItem> activeIssuers = _complianceRepo.GetActiveIssuerCertificates();
-            var failedItems = new List<LintingFailureItem>();
-
-            foreach (var issuer in activeIssuers)
-            {
-                if (string.IsNullOrWhiteSpace(issuer.IssuerCertBase64))
-                    continue;
-
-                string certPem = string.Empty;
-                try
-                {
-                    certPem = LintingAlertHelper.ConvertRawBase64ToPem("CERTIFICATE", issuer.IssuerCertBase64);
-
-                    // Replace LintCertificateAsync with your exact ILinterService method name if different
-                    var lintResult = await _linterService.LintCertificateAsync(certPem);
-
-                    if (lintResult != null && !lintResult.IsCompliant)
-                    {
-                        failedItems.Add(new LintingFailureItem
-                        {
-                            ArtifactPem = certPem,
-                            ErrorMessage = $"Issuer Certificate (CA: {issuer.CAName}, ID: {issuer.CAID}) failed compliance linting checks.",
-                            Linters = lintResult.Linters
-                        });
-                    }
-                }
-                catch (Exception ex)
-                {
-                    failedItems.Add(new LintingFailureItem
-                    {
-                        ArtifactPem = string.IsNullOrEmpty(certPem) ? issuer.IssuerCertBase64 : certPem,
-                        ErrorMessage = $"Exception for CA {issuer.CAName} (ID: {issuer.CAID}): {ex.Message}"
-                    });
-                }
-            }
-
-            if (failedItems.Any())
-            {
-                var recipients = new List<string>
-                {
-                    // TODO: Add recipient emails or load from ApplicationSettings
-                };
-
-                LintingAlertHelper.SendFailureEmail(
-                    subject: "Alert: Issuer Certificate Linting Compliance Failure",
-                    introText: "Please be informed that one or more active Issuer Certificates failed compliance linting checks:",
-                    artifactColumnHeader: "Issuer Certificate (PEM)",
-                    failedItems: failedItems,
-                    recipients: recipients);
-            }
-        }
-    }
-
-    public class IssuerCertItem
-    {
-        public string CAName { get; set; }
-        public int CAID { get; set; }
-        public string IssuerCertBase64 { get; set; }
-    }
-}
-
-CREATE OR ALTER PROCEDURE [dbo].[usp_GetRecentCertsByTypePerIssuer]
-    @HoursBack INT = 24,
-    @TopPerType INT = 2
-AS
-BEGIN
-    SET NOCOUNT ON;
-
-    DECLARE @CutoffDate DATETIME = DATEADD(HOUR, -@HoursBack, GETUTCDATE()); -- Use GETDATE() if your DB stores local time
-
-    WITH RankedCertificates AS
-    (
-        SELECT 
-            ca.CAID,
-            ca.CAName,
-            ca.IssuerCertBase64,
-            c.CertificateID,
-            c.CertTypeID,
-            c.CertificateBase64 AS LeafCertBase64,
-            c.IssuedDate,
-            ROW_NUMBER() OVER (
-                PARTITION BY c.CAID, c.CertTypeID 
-                ORDER BY c.IssuedDate DESC
-            ) AS RowNum
-        FROM dbo.Certificates c
-        INNER JOIN dbo.CertificateAuthorities ca 
-            ON c.CAID = ca.CAID
-        WHERE 
-            c.IsActive = 1                          -- Active leaf certificate
-            AND ca.IsActive = 1                     -- Active issuer
-            AND c.CertTypeID IN (2, 5)              -- 2 = Client, 5 = Server
-            AND c.IssuedDate >= @CutoffDate         -- Issued in the last 24 hours
-    )
-    SELECT 
-        CAID,
-        CAName,
-        CertTypeID,
-        CASE CertTypeID
-            WHEN 5 THEN 'Server'
-            WHEN 2 THEN 'Client'
-            ELSE 'Other'
-        END AS CertTypeName,
-        CertificateID,
-        LeafCertBase64,
-        IssuerCertBase64,
-        IssuedDate
-    FROM RankedCertificates
-    WHERE RowNum <= @TopPerType
-    ORDER BY CAID, CertTypeID DESC, IssuedDate DESC;
-END
-GO
-CREATE OR ALTER PROCEDURE [dbo].[usp_GetRecentServerCertsForOcspPerIssuer]
-    @HoursBack INT = 24,
-    @TopPerIssuer INT = 2
-AS
-BEGIN
-    SET NOCOUNT ON;
-
-    DECLARE @CutoffDate DATETIME = DATEADD(HOUR, -@HoursBack, GETUTCDATE());
-
-    WITH RankedServerCerts AS
-    (
-        SELECT 
-            ca.CAID,
-            ca.CAName,
-            c.CertificateBase64 AS LeafCertBase64,
-            ca.IssuerCertBase64,
-            ROW_NUMBER() OVER (
-                PARTITION BY c.CAID 
-                ORDER BY c.IssuedDate DESC
-            ) AS RowNum
-        FROM dbo.Certificates c
-        INNER JOIN dbo.CertificateAuthorities ca 
-            ON c.CAID = ca.CAID
-        WHERE 
-            c.IsActive = 1
-            AND ca.IsActive = 1
-            AND c.CertTypeID = 5                 -- Server certificates only
-            AND c.IssuedDate >= @CutoffDate
-    )
-    SELECT 
-        CAID,
-        CAName,
-        LeafCertBase64,
-        IssuerCertBase64
-    FROM RankedServerCerts
-    WHERE RowNum <= @TopPerIssuer;
-END
-GO
-
-
-CREATE OR ALTER PROCEDURE [dbo].[usp_GetRecentCertsByTypePerIssuer]
-    @HoursBack INT = 24,
-    @TopPerType INT = 2
-AS
-BEGIN
-    SET NOCOUNT ON;
-
-    DECLARE @CutoffDate DATETIME = DATEADD(HOUR, -@HoursBack, GETUTCDATE());
-
-    WITH RankedCertificates AS
-    (
-        SELECT 
-            ca.CAID,
-            ca.CAName,
-            c.CertificateID,
-            c.CertTypeID,
-            c.CertificateBase64 AS LeafCertBase64,
-            c.IssuedDate,
-            ROW_NUMBER() OVER (
-                PARTITION BY c.CAID, c.CertTypeID 
-                ORDER BY c.IssuedDate DESC
-            ) AS RowNum
-        FROM dbo.Certificates c
-        INNER JOIN dbo.CertificateAuthorities ca 
-            ON c.CAID = ca.CAID
-        WHERE 
-            c.IsActive = 1
-            AND ca.IsActive = 1
-            AND c.CertTypeID IN (2, 5)          -- 2 = Client, 5 = Server
-            AND c.IssuedDate >= @CutoffDate
-    )
-    SELECT 
-        CAID,
-        CAName,
-        CertTypeID,
-        CASE CertTypeID
-            WHEN 5 THEN 'Server'
-            WHEN 2 THEN 'Client'
-            ELSE 'Other'
-        END AS CertTypeName,
-        CertificateID,
-        LeafCertBase64,
-        IssuedDate
-    FROM RankedCertificates
-    WHERE RowNum <= @TopPerType
-    ORDER BY CAID, CertTypeID DESC, IssuedDate DESC;
-END
-GO
-
-CREATE OR ALTER PROCEDURE [dbo].[usp_GetRecentCertsByTypePerIssuer]
-    @HoursBack INT = 24,
-    @TopPerType INT = 2
-AS
-BEGIN
-    SET NOCOUNT ON;
-
-    DECLARE @CutoffDate DATETIME = DATEADD(HOUR, -@HoursBack, GETUTCDATE());
-
-    WITH RankedCertificates AS
-    (
-        SELECT 
-            c.CAID,
-            c.CertificateID,
-            c.CertTypeID,
-            c.CertificateBase64 AS LeafCertBase64,
-            c.IssuedDate,
-            ROW_NUMBER() OVER (
-                PARTITION BY c.CAID, c.CertTypeID 
-                ORDER BY c.IssuedDate DESC
-            ) AS RowNum
-        FROM dbo.Certificates c
-        WHERE 
-            c.IsActive = 1
-            AND c.CertTypeID IN (2, 5)          -- 2 = Client, 5 = Server
-            AND c.IssuedDate >= @CutoffDate
-    )
-    SELECT 
-        CAID,
-        CertTypeID,
-        CASE CertTypeID
-            WHEN 5 THEN 'Server'
-            WHEN 2 THEN 'Client'
-            ELSE 'Other'
-        END AS CertTypeName,
-        CertificateID,
-        LeafCertBase64,
-        IssuedDate
-    FROM RankedCertificates
-    WHERE RowNum <= @TopPerType
-    ORDER BY CAID, CertTypeID DESC, IssuedDate DESC;
-END
-GO
-
-
