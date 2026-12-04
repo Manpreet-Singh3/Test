@@ -21,14 +21,14 @@ public static void SendFailureEmail(
             <p>Hi Team,</p>
             <p>" + WebUtility.HtmlEncode(introText) + @"</p>
             <p><b>Execution Time:</b> " + DateTime.Now.ToString("MM/dd/yyyy HH:mm:ss") + @"</p>
-            <table border='1' cellpadding='6' cellspacing='0' style='border-collapse: collapse; width: 100%; table-layout: fixed;'>
+            <table border='1' cellpadding='6' cellspacing='0' style='border-collapse: collapse; width: 100%;'>
                 <thead>
                     <tr style='background-color: #f2f2f2; text-align: left;'>
-                        <th style='width: 35%;'>" + WebUtility.HtmlEncode(artifactColumnHeader) + @"</th>
-                        <th style='width: 20%;'>Error</th>
-                        <th style='width: 15%;'>Linter Name</th>
-                        <th style='width: 18%;'>Code</th>
-                        <th style='width: 12%;'>Severity</th>
+                        <th style='width: 38%;'>" + WebUtility.HtmlEncode(artifactColumnHeader) + @"</th>
+                        <th style='width: 18%;'>Error</th>
+                        <th style='width: 11%;'>Linter Name</th>
+                        <th style='width: 25%;'>Code</th>
+                        <th style='width: 8%;'>Severity</th>
                     </tr>
                 </thead>
                 <tbody>");
@@ -50,7 +50,12 @@ public static void SendFailureEmail(
         int itemRowSpan = applicableLinters.Sum(l => l.Results.Count);
         if (itemRowSpan == 0) itemRowSpan = 1;
 
-        string formattedPem = $"<pre style='font-family: Consolas, monospace; font-size: 10px; white-space: pre-wrap; word-break: break-all; margin: 0;'>{WebUtility.HtmlEncode(item.ArtifactPem)}</pre>";
+        // Format PEM using <div> instead of <pre> and <br/> for line breaks so it fills the cell width without blank space
+        string encodedPem = WebUtility.HtmlEncode(item.ArtifactPem)
+            .Replace("\r\n", "<br/>")
+            .Replace("\n", "<br/>");
+
+        string formattedPem = $"<div style='font-family: Consolas, monospace; font-size: 10px; word-break: break-all; line-height: 1.2;'>{encodedPem}</div>";
         string formattedError = WebUtility.HtmlEncode(item.ErrorMessage);
 
         bool isFirstRowOfItem = true;
@@ -84,12 +89,12 @@ public static void SendFailureEmail(
 
                     if (isFirstRowOfLinter)
                     {
-                        sb.Append($"<td rowspan='{linterRowSpan}' style='vertical-align: top;'>{linter.LinterName}</td>");
+                        sb.Append($"<td rowspan='{linterRowSpan}' style='vertical-align: top;'>{WebUtility.HtmlEncode(linter.LinterName)}</td>");
                         isFirstRowOfLinter = false;
                     }
 
-                    sb.Append($"<td style='vertical-align: top;'>{err.Code}</td>");
-                    sb.Append($"<td style='vertical-align: top;'>{err.Severity}</td>");
+                    sb.Append($"<td style='vertical-align: top; word-wrap: break-word; overflow-wrap: break-word; word-break: break-all;'>{WebUtility.HtmlEncode(err.Code)}</td>");
+                    sb.Append($"<td style='vertical-align: top;'>{WebUtility.HtmlEncode(err.Severity)}</td>");
                     sb.Append("</tr>");
                 }
             }
