@@ -1,4 +1,4 @@
-using System;
+iusing System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
@@ -378,6 +378,93 @@ BEGIN
     ORDER BY CAID, CertTypeID DESC, IssuedDate DESC;
 END
 GO
+CREATE OR ALTER PROCEDURE [dbo].[usp_GetRecentServerCertsForOcspPerIssuer]
+    @HoursBack INT = 24,
+    @TopPerIssuer INT = 2
+AS
+BEGIN
+    SET NOCOUNT ON;
 
+    DECLARE @CutoffDate DATETIME = DATEADD(HOUR, -@HoursBack, GETUTCDATE());
+
+    WITH RankedServerCerts AS
+    (
+        SELECT 
+            ca.CAID,
+            ca.CAName,
+            c.CertificateBase64 AS LeafCertBase64,
+            ca.IssuerCertBase64,
+            ROW_NUMBER() OVER (
+                PARTITION BY c.CAID 
+                ORDER BY c.IssuedDate DESC
+            ) AS RowNum
+        FROM dbo.Certificates c
+        INNER JOIN dbo.CertificateAuthorities ca 
+            ON c.CAID = ca.CAID
+        WHERE 
+            c.IsActive = 1
+            AND ca.IsActive = 1
+            AND c.CertTypeID = 5                 -- Server certificates only
+            AND c.IssuedDate >= @CutoffDate
+    )
+    SELECT 
+        CAID,
+        CAName,
+        LeafCertBase64,
+        IssuerCertBase64
+    FROM RankedServerCerts
+    WHERE RowNum <= @TopPerIssuer;
+END
+GO
+
+
+CREATE OR ALTER PROCEDURE [dbo].[usp_GetRecentCertsByTypePerIssuer]
+    @HoursBack INT = 24,
+    @TopPerType INT = 2
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE @CutoffDate DATETIME = DATEADD(HOUR, -@HoursBack, GETUTCDATE());
+
+    WITH RankedCertificates AS
+    (
+        SELECT 
+            ca.CAID,
+            ca.CAName,
+            c.CertificateID,
+            c.CertTypeID,
+            c.CertificateBase64 AS LeafCertBase64,
+            c.IssuedDate,
+            ROW_NUMBER() OVER (
+                PARTITION BY c.CAID, c.CertTypeID 
+                ORDER BY c.IssuedDate DESC
+            ) AS RowNum
+        FROM dbo.Certificates c
+        INNER JOIN dbo.CertificateAuthorities ca 
+            ON c.CAID = ca.CAID
+        WHERE 
+            c.IsActive = 1
+            AND ca.IsActive = 1
+            AND c.CertTypeID IN (2, 5)          -- 2 = Client, 5 = Server
+            AND c.IssuedDate >= @CutoffDate
+    )
+    SELECT 
+        CAID,
+        CAName,
+        CertTypeID,
+        CASE CertTypeID
+            WHEN 5 THEN 'Server'
+            WHEN 2 THEN 'Client'
+            ELSE 'Other'
+        END AS CertTypeName,
+        CertificateID,
+        LeafCertBase64,
+        IssuedDate
+    FROM RankedCertificates
+    WHERE RowNum <= @TopPerType
+    ORDER BY CAID, CertTypeID DESC, IssuedDate DESC;
+END
+GO
 
 
