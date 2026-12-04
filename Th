@@ -328,4 +328,56 @@ namespace wv_webCARES.Utility.InternalComplianceMonitor.Monitors
     }
 }
 
+CREATE OR ALTER PROCEDURE [dbo].[usp_GetRecentCertsByTypePerIssuer]
+    @HoursBack INT = 24,
+    @TopPerType INT = 2
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE @CutoffDate DATETIME = DATEADD(HOUR, -@HoursBack, GETUTCDATE()); -- Use GETDATE() if your DB stores local time
+
+    WITH RankedCertificates AS
+    (
+        SELECT 
+            ca.CAID,
+            ca.CAName,
+            ca.IssuerCertBase64,
+            c.CertificateID,
+            c.CertTypeID,
+            c.CertificateBase64 AS LeafCertBase64,
+            c.IssuedDate,
+            ROW_NUMBER() OVER (
+                PARTITION BY c.CAID, c.CertTypeID 
+                ORDER BY c.IssuedDate DESC
+            ) AS RowNum
+        FROM dbo.Certificates c
+        INNER JOIN dbo.CertificateAuthorities ca 
+            ON c.CAID = ca.CAID
+        WHERE 
+            c.IsActive = 1                          -- Active leaf certificate
+            AND ca.IsActive = 1                     -- Active issuer
+            AND c.CertTypeID IN (2, 5)              -- 2 = Client, 5 = Server
+            AND c.IssuedDate >= @CutoffDate         -- Issued in the last 24 hours
+    )
+    SELECT 
+        CAID,
+        CAName,
+        CertTypeID,
+        CASE CertTypeID
+            WHEN 5 THEN 'Server'
+            WHEN 2 THEN 'Client'
+            ELSE 'Other'
+        END AS CertTypeName,
+        CertificateID,
+        LeafCertBase64,
+        IssuerCertBase64,
+        IssuedDate
+    FROM RankedCertificates
+    WHERE RowNum <= @TopPerType
+    ORDER BY CAID, CertTypeID DESC, IssuedDate DESC;
+END
+GO
+
+
 
