@@ -1,134 +1,18 @@
-decodeOCSP: function () {
-    var me = this;
-    var view = this.getView();
-    var centerPanel = view.down('#centerPanel');
-    var ocspForm = view.down('#OCSPForm');
-    var ocspFileField = centerPanel.down('#ocspFileField');
-    var certFileField = centerPanel.down('#ocspLeafCertFileField');
-
-    var ocspFile = ocspFileField.fileInputEl.el.dom.files[0];
-    var certFile = certFileField.fileInputEl.el.dom.files[0];
-
-    var myMask = new Ext.LoadMask({
-        msg: 'Please wait...',
-        target: centerPanel
-    });
-    myMask.show();
-
-    if (!ocspForm.isValid()) {
-        Ext.Msg.alert('Validation', 'Please provide a valid input.');
-        myMask.hide();
-        return;
-    }
-
-    var values = ocspForm.getValues();
-    var source = values.ocspSource;
-
-    if (source === 'cert' && Ext.isEmpty(values.leafCertBase64) && !certFile) {
-        Ext.Msg.alert('Validation', 'Please choose a certificate file or paste Certificate Data.');
-        myMask.hide();
-        return;
-    }
-
-    var onSuccess = function (response) {
-        var jsonData = JSON.parse(response.responseText);
-        myMask.hide();
-
-        if (!jsonData.success) {
-            Ext.Msg.alert('OCSP Error', jsonData.message || 'Failed to decode OCSP response.');
-            return;
-        }
-
-        me.loadOCSPPanels(jsonData.data);
+ string? QueryIssuerCertFromDb(string issuerSubjectDn, string? akiHex)
+{
+    var parameters = new List<SqlParameter>
+    {
+        new("@SubjectDN", SqlDbType.VarChar, 1000) { Value = issuerSubjectDn },
+        new("@SubjectKeyIdentifier", SqlDbType.VarChar, 200) { Value = (object?)akiHex ?? DBNull.Value }
     };
 
-    var onFailure = function (response) {
-        myMask.hide();
-        centerPanel.down('#OCSPStatusField').setHidden(true);
-        centerPanel.down('#OcspLintResultPanel').setHidden(true);
-        centerPanel.down('#OCSPPropertiesPanel').setHidden(true);
-        centerPanel.down('#OCSPTextPanel').setHidden(true);
-        Ext.Msg.alert('OCSP Error', 'Failed to decode OCSP response.');
-    };
-
-    // For file upload (OCSP file or Certificate file)
-    if ((source === 'file' && ocspFile) || (source === 'cert' && certFile)) {
-        var formData = {
-            OcspSource: source,
-            OcspBase64: values.ocspBase64 || '',
-            LeafCertBase64: values.leafCertBase64 || ''
-        };
-
-        if (source === 'file' && ocspFile) {
-            formData.OcspFile = ocspFile;
-        }
-        if (source === 'cert' && certFile) {
-            formData.LeafCertFile = certFile;
-        }
-
-        Ext.create('Webvision.utils.OATIFormData', {
-            url: UrlManager.buildURL(UrlManager.apiURL(), '/PKITools/GetOcspDecodeData'),
-            data: formData,
-            scope: this,
-            success: onSuccess,
-            failure: onFailure
-        });
-    }
-    // For Base64 / PEM text input
-    else {
-        Ext.Ajax.request({
-            url: UrlManager.buildURL(UrlManager.apiURL(), '/PKITools/GetOcspDecodeData'),
-            reader: {
-                type: 'json'
-            },
-            headers: { 'accept': '*/*' },
-            method: 'POST',
-            cors: true,
-            scope: this,
-            params: {
-                "OcspSource": source,
-                "OcspBase64": values.ocspBase64 || '',
-                "LeafCertBase64": values.leafCertBase64 || ''
-            },
-            success: onSuccess,
-            failure: onFailure
-        });
-    }
-},
-
-loadOCSPPanels: function (res) {
-    var me = this;
-    var centerPanel = me.getView().down('#centerPanel');
-    var lintPanel = centerPanel.down('#OcspLintResultPanel');
-    var statusField = centerPanel.down('#OCSPStatusField');
-
-    if (res.CertLintingResult) {
-        me.updateLintGrid(lintPanel, res);
-        lintPanel.setHidden(res.CertLintingResult.IsCompliant);
-
-        if (res.CertLintingResult.IsCompliant) {
-            statusField.setHtml(
-                '<div style="background-color:#d1e7dd; color:#0f5132; border:1px solid #badbcc; border-radius:6px; padding:12px 16px; display:flex; align-items:center; gap:10px;">' +
-                    '<i class="fas fa-check-circle" style="color:#198754; font-size:20px;"></i>' +
-                    '<span><strong>Linting passed!</strong> The OCSP response passed linting and is compliant.</span>' +
-                '</div>'
-            );
-        } else {
-            statusField.setHtml(
-                '<div style="background-color:#f8d7da; color:#842029; border:1px solid #f5c2c7; border-radius:6px; padding:12px 16px; display:flex; align-items:center; gap:10px;">' +
-                    '<i class="fas fa-times-circle" style="color:#dc3545; font-size:20px;"></i>' +
-                    '<span><strong>Linting failed!</strong> The OCSP response failed linting and is not compliant. Please review the issues below.</span>' +
-                '</div>'
-            );
-        }
-        statusField.setHidden(false);
+    DataSet ds = DatabaseManager.GetDataSetFromProcedure("usp_CARES_GetIssuerCertificate", parameters);
+    if (ds != null && ds.Tables.Count > 0 && ds.Tables[0].Rows.Count > 0)
+    {
+        DataRow row = ds.Tables[0].Rows[0];
+        return row.GetColumnValue<string>("CertificateBase64");
     }
 
-    var propsPanel = centerPanel.down('#OCSPPropertiesPanel');
-    me.loadPanel(propsPanel, res.OcspProperties);
-    propsPanel.setHidden(false);
-
-    var textPanel = centerPanel.down('#OCSPTextPanel');
-    textPanel.down('#ocspTextOutput').setValue(res.OcspText || '');
-    textPanel.setHidden(false);
+    return null;
 }
+
