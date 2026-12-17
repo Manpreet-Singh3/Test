@@ -1,0 +1,98 @@
+decodeOCSP: function () {
+    var me = this;
+    var centerPanel = me.getView().down('#centerPanel');
+    var formPanel = centerPanel.down('#OCSPForm');
+    var form = formPanel.getForm();
+
+    if (!form.isValid()) {
+        return;
+    }
+
+    var values = form.getValues();
+    var ocspFileInput = formPanel.down('#ocspFileField').fileInputEl.dom;
+    var certFileInput = formPanel.down('#ocspLeafCertFileField').fileInputEl.dom;
+
+    if (values.ocspSource === 'cert' &&
+        Ext.isEmpty(values.leafCertBase64) &&
+        (!certFileInput.files || certFileInput.files.length === 0)) {
+        Ext.Msg.alert('Validation Error', 'Please choose a certificate file or paste Certificate Data.');
+        return;
+    }
+
+    var formData = new FormData();
+    formData.append('OcspSource', values.ocspSource);
+    formData.append('OcspBase64', values.ocspBase64 || '');
+    formData.append('LeafCertBase64', values.leafCertBase64 || '');
+
+    if (ocspFileInput && ocspFileInput.files && ocspFileInput.files.length > 0) {
+        formData.append('OcspFile', ocspFileInput.files[0]);
+    }
+    if (certFileInput && certFileInput.files && certFileInput.files.length > 0) {
+        formData.append('LeafCertFile', certFileInput.files[0]);
+    }
+
+    formPanel.setLoading('Decoding OCSP response...');
+
+    Ext.Ajax.request({
+        url: UrlManager.buildURL(UrlManager.apiURL(), '/PKITools/GetOcspDecodeData'),
+        method: 'POST',
+        cors: true,
+        rawData: formData,
+        headers: {
+            'accept': '*/*',
+            'Content-Type': null
+        },
+        success: function (response) {
+            formPanel.setLoading(false);
+            var json = Ext.decode(response.responseText);
+
+            if (!json.success) {
+                Ext.Msg.alert('OCSP Error', json.message || 'Failed to decode OCSP response.');
+                return;
+            }
+
+            var res = json.data;
+            var lintPanel = centerPanel.down('#OcspLintResultPanel');
+            var statusField = centerPanel.down('#OCSPStatusField');
+
+            if (res.CertLintingResult) {
+                me.updateLintGrid(lintPanel, res);
+                lintPanel.setHidden(res.CertLintingResult.IsCompliant);
+
+                if (res.CertLintingResult.IsCompliant) {
+                    statusField.setHtml(
+                        '<div style="background-color:#d1e7dd; color:#0f5132; border:1px solid #badbcc; border-radius:6px; padding:12px 16px; display:flex; align-items:center; gap:10px;">' +
+                            '<i class="fas fa-check-circle" style="color:#198754; font-size:20px;"></i>' +
+                            '<span><strong>Linting passed!</strong> The OCSP response passed linting and is compliant.</span>' +
+                        '</div>'
+                    );
+                } else {
+                    statusField.setHtml(
+                        '<div style="background-color:#f8d7da; color:#842029; border:1px solid #f5c2c7; border-radius:6px; padding:12px 16px; display:flex; align-items:center; gap:10px;">' +
+                            '<i class="fas fa-times-circle" style="color:#dc3545; font-size:20px;"></i>' +
+                            '<span><strong>Linting failed!</strong> The OCSP response failed linting and is not compliant. Please review the issues below.</span>' +
+                        '</div>'
+                    );
+                }
+                statusField.setHidden(false);
+            }
+
+            var propsPanel = centerPanel.down('#OCSPPropertiesPanel');
+            me.loadPanel(propsPanel, res.OcspProperties);
+            propsPanel.setHidden(false);
+
+            var textPanel = centerPanel.down('#OCSPTextPanel');
+            textPanel.down('#ocspTextOutput').setValue(res.OcspText || '');
+            textPanel.setHidden(false);
+        },
+        failure: function (response) {
+            formPanel.setLoading(false);
+            var msg = 'Failed to decode OCSP response.';
+            try {
+                var errJson = Ext.decode(response.responseText);
+                msg = errJson.message || errJson.title || msg;
+            } catch (e) { }
+            Ext.Msg.alert('OCSP Error', msg);
+        }
+    });
+}
