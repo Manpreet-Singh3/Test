@@ -1,18 +1,47 @@
- string? QueryIssuerCertFromDb(string issuerSubjectDn, string? akiHex)
-{
-    var parameters = new List<SqlParameter>
-    {
-        new("@SubjectDN", SqlDbType.VarChar, 1000) { Value = issuerSubjectDn },
-        new("@SubjectKeyIdentifier", SqlDbType.VarChar, 200) { Value = (object?)akiHex ?? DBNull.Value }
-    };
+loadOCSPPanels: function (res) {
+    var me = this;
+    var centerPanel = me.getView().down('#centerPanel');
+    var lintPanel = centerPanel.down('#OcspLintResultPanel');
+    var statusField = centerPanel.down('#OCSPStatusField');
 
-    DataSet ds = DatabaseManager.GetDataSetFromProcedure("usp_CARES_GetIssuerCertificate", parameters);
-    if (ds != null && ds.Tables.Count > 0 && ds.Tables[0].Rows.Count > 0)
-    {
-        DataRow row = ds.Tables[0].Rows[0];
-        return row.GetColumnValue<string>("CertificateBase64");
+    // <-- 1. Check for non-successful OCSP responder status first (0 = Successful)
+    if (res.ResponseStatusCode !== 0) {
+        lintPanel.setHidden(true);
+        statusField.setHtml(
+            '<div style="background-color:#fff3cd; color:#664d03; border:1px solid #ffecb5; border-radius:6px; padding:12px 16px; display:flex; align-items:center; gap:10px;">' +
+                '<i class="fas fa-exclamation-triangle" style="color:#ffc107; font-size:20px;"></i>' +
+                '<span><strong>Non-Successful OCSP Status:</strong> ' + res.OcspProperties['Response Status'] + ' (No BasicOCSPResponse payload returned by responder).</span>' +
+            '</div>'
+        );
+        statusField.setHidden(false);
+    } else if (res.CertLintingResult) {
+        // <-- 2. Keep your existing linting banner logic here
+        me.updateLintGrid(lintPanel, res);
+        lintPanel.setHidden(res.CertLintingResult.IsCompliant);
+
+        if (res.CertLintingResult.IsCompliant) {
+            statusField.setHtml(
+                '<div style="background-color:#d1e7dd; color:#0f5132; border:1px solid #badbcc; border-radius:6px; padding:12px 16px; display:flex; align-items:center; gap:10px;">' +
+                    '<i class="fas fa-check-circle" style="color:#198754; font-size:20px;"></i>' +
+                    '<span><strong>Linting passed!</strong> The OCSP response passed linting and is compliant.</span>' +
+                '</div>'
+            );
+        } else {
+            statusField.setHtml(
+                '<div style="background-color:#f8d7da; color:#842029; border:1px solid #f5c2c7; border-radius:6px; padding:12px 16px; display:flex; align-items:center; gap:10px;">' +
+                    '<i class="fas fa-times-circle" style="color:#dc3545; font-size:20px;"></i>' +
+                    '<span><strong>Linting failed!</strong> The OCSP response failed linting and is not compliant. Please review the issues below.</span>' +
+                '</div>'
+            );
+        }
+        statusField.setHidden(false);
     }
 
-    return null;
-}
+    var propsPanel = centerPanel.down('#OCSPPropertiesPanel');
+    me.loadPanel(propsPanel, res.OcspProperties);
+    propsPanel.setHidden(false);
 
+    var textPanel = centerPanel.down('#OCSPTextPanel');
+    textPanel.down('#ocspTextOutput').setValue(res.OcspText || '');
+    textPanel.setHidden(false);
+}
