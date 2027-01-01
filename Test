@@ -1,83 +1,103 @@
-[DataMember(Order = 19)]
-public int CertValidityMinutes { get; set; }
-
-[DataMember(Order = 20)]
-public List<string> CertificatePolicies { get; set; } = new();
-
-[DataMember(Order = 21)]
-public string CertPolicy1 { get; set; } = string.Empty;
-
-[DataMember(Order = 22)]
-public string CertPolicy2 { get; set; } = string.Empty;
-
-[DataMember(Order = 23)]
-public List<string> SanDnsNames { get; set; } = new();
-
-[DataMember(Order = 24)]
-public List<string> SanRfc822Names { get; set; } = new();
-
-
-// 1. Validity in minutes (replaces SQL DATEDIFF(N, NotBefore, NotAfter))
-int certValidityMinutes = (int)(cert.NotAfter - cert.NotBefore).TotalMinutes;
-
-// 2. Certificate Policies OIDs (replaces [1]Certificate Policy: and [3]Certificate Policy: slicing)
-List<string> policyOids = GetCertificatePolicyOids(cert);
-string certPolicy1 = policyOids.Count >= 3 ? policyOids[2] : string.Empty; // [3]Certificate Policy
-string certPolicy2 = policyOids.Count >= 1 ? policyOids[0] : string.Empty; // [1]Certificate Policy
-
-// 3. Subject Alternative Names: DNS Name (tag 2) & RFC822 Name (tag 1)
-var (sanDnsNames, sanRfc822Names) = GetSubjectAlternativeNames(cert);
-
-private static List<string> GetCertificatePolicyOids(X509Certificate cert)
+namespace webCARES_API.DecodeCSR.Models
 {
-    var result = new List<string>();
-    Asn1OctetString extVal = cert.GetExtensionValue(X509Extensions.CertificatePolicies);
-    if (extVal == null) return result;
-
-    var policies = CertificatePolicies.GetInstance(Asn1Object.FromByteArray(extVal.GetOctets()));
-    foreach (PolicyInformation policyInfo in policies.GetPolicyInformation())
+    public class CSRDecodeAndParseResponse : CSRDecoderResponse
     {
-        result.Add(policyInfo.PolicyIdentifier.Id);
+        public string Subject { get; set; } = string.Empty;
+        public string CommonName { get; set; } = string.Empty;
+        public string OrganizationalUnit { get; set; } = string.Empty;
+        public string Organization { get; set; } = string.Empty;
+        public string Locality { get; set; } = string.Empty;
+        public string State { get; set; } = string.Empty;
+        public string Country { get; set; } = string.Empty;
+        public string EmailAddress { get; set; } = string.Empty;
+        public string SAN { get; set; } = string.Empty;
+        public string KeyAlgorithm { get; set; } = string.Empty;
+        public int KeySize { get; set; }
     }
-    return result;
-}
-
-private static (List<string> DnsNames, List<string> Rfc822Names) GetSubjectAlternativeNames(X509Certificate cert)
-{
-    var dnsNames = new List<string>();
-    var rfc822Names = new List<string>();
-
-    var sans = cert.GetSubjectAlternativeNames();
-    if (sans == null) return (dnsNames, rfc822Names);
-
-    foreach (System.Collections.IList entry in sans)
-    {
-        int tag = Convert.ToInt32(entry[0]);
-        string value = entry[1]?.ToString() ?? string.Empty;
-
-        if (tag == GeneralName.DnsName)         // tag 2 ("DNS Name=")
-            dnsNames.Add(value);
-        else if (tag == GeneralName.Rfc822Name) // tag 1 ("RFC822 Name=")
-            rfc822Names.Add(value);
-    }
-
-    return (dnsNames, rfc822Names);
 }
 
 
-<webset #CertValidity# = #XmlParser.s:Envelope.s:Body.ParseCertificateResponse.ParseCertificateResult.CertValidityMinutes.GetText()#>
-<webset #CertPolicy1# = #XmlParser.s:Envelope.s:Body.ParseCertificateResponse.ParseCertificateResult.CertPolicy1.GetText()#>
-<webset #CertPolicy2# = #XmlParser.s:Envelope.s:Body.ParseCertificateResponse.ParseCertificateResult.CertPolicy2.GetText()#>
+[OperationContract]
+CSRDecodeAndParseResponse DecodeAndParseCSR(CSRDecoderDataModel data);
 
-<webif #(ParameterExists(OATICertType)) && (OATICertType = "EEC")#>
-    <webset #SAN# = #XmlParser.s:Envelope.s:Body.ParseCertificateResponse.ParseCertificateResult.SanRfc822Names.string[0].GetText()#>
-<webelseif #(ParameterExists(OATICertType)) && (OATICertType = "Server")#>
-    <webset #SAN# = #XmlParser.s:Envelope.s:Body.ParseCertificateResponse.ParseCertificateResult.SanDnsNames.string[0].GetText()#>
-</webif>
+public CSRDecodeAndParseResponse DecodeAndParseCSR(CSRDecoderDataModel data)
+{
+    // 1. Run existing DecodeCSR compliance checks & logging untouched
+    CSRDecoderResponse baseResult = DecodeCSR(data);
 
-CertValidityMinutes = certValidityMinutes,
-CertificatePolicies = policyOids,
-CertPolicy1 = certPolicy1,
-CertPolicy2 = certPolicy2,
-SanDnsNames = sanDnsNames,
-SanRfc822Names = sanRfc822Names,
+    var response = new CSRDecodeAndParseResponse
+    {
+        IsCompliant = baseResult.IsCompliant,
+        ISOVInfoMissing = baseResult.ISOVInfoMissing,
+        Checkers = baseResult.Checkers
+    };
+
+    // 2. Parse CSR properties using your existing CsrParser & _certificateValidation helpers
+    var csrParserResponse = CsrParser.ParseCsr(data.CSR);
+    if (!string.IsNullOrEmpty(csrParserResponse.error.Message) || csrParserResponse.csrObject == null)
+    {
+        return response;
+    }
+
+    var csrObj = csrParserResponse.csrObject;
+    var sub = csrObj.GetCertificationRequestInfo().Subject;
+    var pubKey = csrObj.GetPublicKey();
+
+    bool isServer = string.Equals(data.OATICertType?.Trim(), "Server", StringComparison.OrdinalIgnoreCase);
+    bool isEec = string.Equals(data.OATICertType?.Trim(), "EEC", StringComparison.OrdinalIgnoreCase);
+
+    string cn = _certificateValidation.GetSubjectComponnt(sub, X509Name.CN);
+    string ou = isServer ? string.Empty : _certificateValidation.GetSubjectComponnt(sub, X509Name.OU);
+    string org = _certificateValidation.GetSubjectComponnt(sub, X509Name.O);
+    string locality = _certificateValidation.GetSubjectComponnt(sub, X509Name.L);
+    string state = _certificateValidation.GetSubjectComponnt(sub, X509Name.ST);
+    string country = _certificateValidation.GetSubjectComponnt(sub, X509Name.C);
+    string email = _certificateValidation.GetSubjectComponnt(sub, X509Name.EmailAddress);
+
+    // SAN rule from parsecertrequest.wml: EEC -> EmailAddress, otherwise CommonName
+    string san = isEec && !string.IsNullOrEmpty(email) ? email : cn;
+
+    response.Subject = sub.ToString();
+    response.CommonName = cn;
+    response.OrganizationalUnit = ou;
+    response.Organization = org;
+    response.Locality = locality;
+    response.State = state;
+    response.Country = country;
+    response.EmailAddress = email;
+    response.SAN = san;
+
+    if (pubKey is Org.BouncyCastle.Crypto.Parameters.RsaKeyParameters rsa)
+    {
+        response.KeyAlgorithm = "RSA";
+        response.KeySize = rsa.Modulus.BitLength;
+    }
+    else if (pubKey is Org.BouncyCastle.Crypto.Parameters.ECPublicKeyParameters ec)
+    {
+        response.KeyAlgorithm = "ECDSA";
+        response.KeySize = ec.Parameters.Curve.FieldSize;
+    }
+
+    return response;
+}
+
+
+<webSoapCall Method="DecodeAndParseCSR" Secure=1 URL="https://#ServerURL#/webCARES_API/CertificateService.asmx?wsdl"
+             CertificateFile="#CertificatePath#" PfxPassword="#CertificatePassword#"
+             MethodURI="http://tempuri.org" sentmessage="send"
+             Response="DecodeCSRResponse">
+    <webSoapParam Name="m:data" Value="#data#">
+</webSoapCall>
+
+<webXMLParse XmlDoc=#DecodeCSRResponse.ReplyEnvelope# DomRoot="XmlParserServer"></webXMLParse>
+<webset #isCompliant# = #XmlParserServer.s:Envelope.s:Body.DecodeAndParseCSRResponse.DecodeAndParseCSRResult.IsCompliant.GetText()#>
+
+<!-- Parsed CSR properties -->
+<webset #CommonName# = #XmlParserServer.s:Envelope.s:Body.DecodeAndParseCSRResponse.DecodeAndParseCSRResult.CommonName.GetText()#>
+<webset #OrganizationalUnit# = #XmlParserServer.s:Envelope.s:Body.DecodeAndParseCSRResponse.DecodeAndParseCSRResult.OrganizationalUnit.GetText()#>
+<webset #Organization# = #XmlParserServer.s:Envelope.s:Body.DecodeAndParseCSRResponse.DecodeAndParseCSRResult.Organization.GetText()#>
+<webset #Locality# = #XmlParserServer.s:Envelope.s:Body.DecodeAndParseCSRResponse.DecodeAndParseCSRResult.Locality.GetText()#>
+<webset #State# = #XmlParserServer.s:Envelope.s:Body.DecodeAndParseCSRResponse.DecodeAndParseCSRResult.State.GetText()#>
+<webset #Country# = #XmlParserServer.s:Envelope.s:Body.DecodeAndParseCSRResponse.DecodeAndParseCSRResult.Country.GetText()#>
+<webset #EmailAddress# = #XmlParserServer.s:Envelope.s:Body.DecodeAndParseCSRResponse.DecodeAndParseCSRResult.EmailAddress.GetText()#>
+<webset #SAN# = #XmlParserServer.s:Envelope.s:Body.DecodeAndParseCSRResponse.DecodeAndParseCSRResult.SAN.GetText()#>
