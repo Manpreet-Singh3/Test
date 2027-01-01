@@ -1,0 +1,77 @@
+[DataMember(Order = 19)]
+public int CertValidityMinutes { get; set; }
+
+[DataMember(Order = 20)]
+public List<string> CertificatePolicies { get; set; } = new();
+
+[DataMember(Order = 21)]
+public string CertPolicy1 { get; set; } = string.Empty;
+
+[DataMember(Order = 22)]
+public string CertPolicy2 { get; set; } = string.Empty;
+
+[DataMember(Order = 23)]
+public List<string> SanDnsNames { get; set; } = new();
+
+[DataMember(Order = 24)]
+public List<string> SanRfc822Names { get; set; } = new();
+
+
+// 1. Validity in minutes (replaces SQL DATEDIFF(N, NotBefore, NotAfter))
+int certValidityMinutes = (int)(cert.NotAfter - cert.NotBefore).TotalMinutes;
+
+// 2. Certificate Policies OIDs (replaces [1]Certificate Policy: and [3]Certificate Policy: slicing)
+List<string> policyOids = GetCertificatePolicyOids(cert);
+string certPolicy1 = policyOids.Count >= 3 ? policyOids[2] : string.Empty; // [3]Certificate Policy
+string certPolicy2 = policyOids.Count >= 1 ? policyOids[0] : string.Empty; // [1]Certificate Policy
+
+// 3. Subject Alternative Names: DNS Name (tag 2) & RFC822 Name (tag 1)
+var (sanDnsNames, sanRfc822Names) = GetSubjectAlternativeNames(cert);
+
+private static List<string> GetCertificatePolicyOids(X509Certificate cert)
+{
+    var result = new List<string>();
+    Asn1OctetString extVal = cert.GetExtensionValue(X509Extensions.CertificatePolicies);
+    if (extVal == null) return result;
+
+    var policies = CertificatePolicies.GetInstance(Asn1Object.FromByteArray(extVal.GetOctets()));
+    foreach (PolicyInformation policyInfo in policies.GetPolicyInformation())
+    {
+        result.Add(policyInfo.PolicyIdentifier.Id);
+    }
+    return result;
+}
+
+private static (List<string> DnsNames, List<string> Rfc822Names) GetSubjectAlternativeNames(X509Certificate cert)
+{
+    var dnsNames = new List<string>();
+    var rfc822Names = new List<string>();
+
+    var sans = cert.GetSubjectAlternativeNames();
+    if (sans == null) return (dnsNames, rfc822Names);
+
+    foreach (System.Collections.IList entry in sans)
+    {
+        int tag = Convert.ToInt32(entry[0]);
+        string value = entry[1]?.ToString() ?? string.Empty;
+
+        if (tag == GeneralName.DnsName)         // tag 2 ("DNS Name=")
+            dnsNames.Add(value);
+        else if (tag == GeneralName.Rfc822Name) // tag 1 ("RFC822 Name=")
+            rfc822Names.Add(value);
+    }
+
+    return (dnsNames, rfc822Names);
+}
+
+
+<webset #CertValidity# = #XmlParser.s:Envelope.s:Body.ParseCertificateResponse.ParseCertificateResult.CertValidityMinutes.GetText()#>
+<webset #CertPolicy1# = #XmlParser.s:Envelope.s:Body.ParseCertificateResponse.ParseCertificateResult.CertPolicy1.GetText()#>
+<webset #CertPolicy2# = #XmlParser.s:Envelope.s:Body.ParseCertificateResponse.ParseCertificateResult.CertPolicy2.GetText()#>
+
+<webif #(ParameterExists(OATICertType)) && (OATICertType = "EEC")#>
+    <webset #SAN# = #XmlParser.s:Envelope.s:Body.ParseCertificateResponse.ParseCertificateResult.SanRfc822Names.string[0].GetText()#>
+<webelseif #(ParameterExists(OATICertType)) && (OATICertType = "Server")#>
+    <webset #SAN# = #XmlParser.s:Envelope.s:Body.ParseCertificateResponse.ParseCertificateResult.SanDnsNames.string[0].GetText()#>
+</webif>
+
