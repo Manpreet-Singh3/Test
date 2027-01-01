@@ -75,3 +75,9 @@ private static (List<string> DnsNames, List<string> Rfc822Names) GetSubjectAlter
     <webset #SAN# = #XmlParser.s:Envelope.s:Body.ParseCertificateResponse.ParseCertificateResult.SanDnsNames.string[0].GetText()#>
 </webif>
 
+CertValidityMinutes = certValidityMinutes,
+CertificatePolicies = policyOids,
+CertPolicy1 = certPolicy1,
+CertPolicy2 = certPolicy2,
+SanDnsNames = sanDnsNames,
+SanRfc822Names = sanRfc822Names,
